@@ -1,0 +1,18 @@
+#pragma once
+
+// Copy this file to ota_config.h and fill in real values.
+// ota_config.h is gitignored. Without it the node simply never OTA-checks.
+
+#define OTA_ENABLED     1
+
+// Site WiFi. Must be on the same channel as ESPNOW_CHANNEL in main.cpp,
+// which is already a deployment constraint, so this costs nothing extra.
+#define OTA_WIFI_SSID   "your-ssid"
+#define OTA_WIFI_PASS   "your-password"
+
+// Version contract: plain text integer at VERSION_URL. When it parses to a
+// number greater than SENSOR_FW_VERSION in main.cpp, the node pulls FW_URL
+// and flashes it. Any static file host works (GitHub raw, S3, the router's
+// own USB share).
+#define OTA_VERSION_URL "https://example.com/frost/latest.txt"
+#define OTA_FW_URL      "https://example.com/frost/sensor_node.bin"

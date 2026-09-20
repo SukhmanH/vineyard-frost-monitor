@@ -1,0 +1,312 @@
+# Grafana unified alerting provisioning for vineyard-frost-monitor.
+#
+# Install: copy into your Grafana's provisioning dir, typically
+#   /etc/grafana/provisioning/alerting/frost.yaml
+# or Docker: mount at /etc/grafana/provisioning/alerting/frost.yaml
+#
+# One substitution required first: replace INFLUX_DATASOURCE_UID with the UID
+# of your InfluxDB datasource (Grafana UI -> Connections -> Data sources,
+# it is in the URL). grep -c INFLUX_DATASOURCE_UID should return 0 before use.
+#
+# Shape tested against Grafana 10.x provisioning docs. UNVERIFIED against a
+# live instance from this repo; export one rule from the UI once and diff
+# field names before trusting a fleet rollout.
+#
+# Silence detection works through noDataState: Alerting. If the Flux query
+# returns nothing in its window, the rule fires regardless of the threshold
+# condition, which is exactly the "dead node is worse than a cold reading"
+# failure mode.
+#
+# For that to work the threshold condition must be one that real data can never
+# satisfy, so noData is the only path to Alerting. Hence `lt -1000000`: no
+# temperature reading is ever below that, so the condition is always false while
+# packets are arriving. Using `gt -1000000` inverts it, since every real reading
+# is above -1000000, and the rule then sits in Alerting permanently while the
+# node is perfectly healthy.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: frost-monitor
+    folder: Frost Monitor
+    interval: 5m
+    rules:
+      # ---- node silence: fires when a node stops reporting ----
+      - uid: frost-top-silent
+        title: "top node silent >40m"
+        condition: C
+        for: 10m
+        noDataState: Alerting
+        execErrState: Error
+        annotations:
+          summary: "top has not uploaded in 40+ minutes during active monitoring"
+        labels:
+          severity: critical
+          class: node-silence
+        data:
+          - refId: A
+            relativeTimeRange: { from: 2400, to: 0 }
+            datasourceUid: INFLUX_DATASOURCE_UID
+            model:
+              datasource: { type: influxdb, uid: INFLUX_DATASOURCE_UID }
+              query: 'from(bucket: "frost") |> range(start: v.timeRangeStart) |> filter(fn: (r) => r._measurement == "vineyard" and r._field == "temp_c" and r.node_id == "top") |> last()'
+              rawQuery: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              type: classic_conditions
+              conditions:
+                - evaluator: { params: [-1000000], type: lt }
+                  operator: { type: and }
+                  query: { params: [A] }
+                  reducer: { params: [], type: last }
+                  type: query
+        isPaused: false
+
+      - uid: frost-mid-silent
+        title: "mid node silent >40m"
+        condition: C
+        for: 10m
+        noDataState: Alerting
+        execErrState: Error
+        annotations:
+          summary: "mid has not uploaded in 40+ minutes during active monitoring"
+        labels:
+          severity: critical
+          class: node-silence
+        data:
+          - refId: A
+            relativeTimeRange: { from: 2400, to: 0 }
+            datasourceUid: INFLUX_DATASOURCE_UID
+            model:
+              datasource: { type: influxdb, uid: INFLUX_DATASOURCE_UID }
+              query: 'from(bucket: "frost") |> range(start: v.timeRangeStart) |> filter(fn: (r) => r._measurement == "vineyard" and r._field == "temp_c" and r.node_id == "mid") |> last()'
+              rawQuery: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              type: classic_conditions
+              conditions:
+                - evaluator: { params: [-1000000], type: lt }
+                  operator: { type: and }
+                  query: { params: [A] }
+                  reducer: { params: [], type: last }
+                  type: query
+        isPaused: false
+
+      # ---- base death catch-all: nothing at all has arrived ----
+      - uid: frost-no-data-any
+        title: "no telemetry from any node in 45m"
+        condition: C
+        for: 15m
+        noDataState: Alerting
+        execErrState: Error
+        annotations:
+          summary: "base dead, upload chain broken, or site outage; healthchecks should also be firing"
+        labels:
+          severity: critical
+          class: node-silence
+        data:
+          - refId: A
+            relativeTimeRange: { from: 2700, to: 0 }
+            datasourceUid: INFLUX_DATASOURCE_UID
+            model:
+              datasource: { type: influxdb, uid: INFLUX_DATASOURCE_UID }
+              query: 'from(bucket: "frost") |> range(start: v.timeRangeStart) |> filter(fn: (r) => r._measurement == "vineyard") |> last() |> group()'
+              rawQuery: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              type: classic_conditions
+              conditions:
+                - evaluator: { params: [-1000000], type: lt }
+                  operator: { type: and }
+                  query: { params: [A] }
+                  reducer: { params: [], type: last }
+                  type: query
+        isPaused: false
+
+      # ---- sensor fault: node alive, measurement untrustworthy ----
+      - uid: frost-sensor-fault
+        title: "sensor fault flag set in last 30m"
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        annotations:
+          summary: "a node reported flags bit0: SHT40 read failing, radio and battery fine"
+        labels:
+          severity: warning
+          class: sensor-fault
+        data:
+          - refId: A
+            relativeTimeRange: { from: 1800, to: 0 }
+            datasourceUid: INFLUX_DATASOURCE_UID
+            model:
+              datasource: { type: influxdb, uid: INFLUX_DATASOURCE_UID }
+              query: 'from(bucket: "frost") |> range(start: v.timeRangeStart) |> filter(fn: (r) => r._measurement == "vineyard" and r._field == "flags") |> last() |> group()'
+              rawQuery: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              type: classic_conditions
+              conditions:
+                - evaluator: { params: [0], type: gt }
+                  operator: { type: and }
+                  query: { params: [A] }
+                  reducer: { params: [], type: max }
+                  type: query
+        isPaused: false
+
+      # ---- battery low: winter solar shortfalls show up weeks early ----
+      - uid: frost-battery-low
+        title: "battery below 3300 mV (7d low)"
+        condition: C
+        for: 6h
+        noDataState: OK
+        execErrState: Error
+        annotations:
+          summary: "a node's weekly minimum battery is under 3300 mV; check solar path before it dies"
+        labels:
+          severity: warning
+          class: power
+        data:
+          - refId: A
+            relativeTimeRange: { from: 604800, to: 0 }
+            datasourceUid: INFLUX_DATASOURCE_UID
+            model:
+              datasource: { type: influxdb, uid: INFLUX_DATASOURCE_UID }
+              query: 'from(bucket: "frost") |> range(start: v.timeRangeStart) |> filter(fn: (r) => r._measurement == "vineyard" and r._field == "battery_mv") |> min() |> group()'
+              rawQuery: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              type: classic_conditions
+              conditions:
+                - evaluator: { params: [3300], type: lt }
+                  operator: { type: and }
+                  query: { params: [A] }
+                  reducer: { params: [], type: min }
+                  type: query
+        isPaused: false
+
+      # ---- frost: the alarm this product exists for ----
+      # Alerts on frost_state, the base's own verdict against the ACTIVE growth
+      # stage, rather than a hardcoded temperature. Re-deriving the damage line
+      # here would mean a second copy of STAGE_THRESHOLDS that goes stale the
+      # moment the grower changes stage over serial.
+      #   1=OK 2=WATCH 3=WARN 4=FROST   (fault rows carry no frost_state)
+      # reducer max = worst node in the window; evaluator uses .5 offsets so
+      # integer states compare cleanly.
+      - uid: frost-critical
+        title: "FROST: tissue damage line reached"
+        condition: C
+        for: 0s
+        noDataState: NoData
+        execErrState: Error
+        annotations:
+          summary: "a node is at or below the stage frost line: bud damage is happening now"
+        labels:
+          severity: critical
+          class: frost
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: INFLUX_DATASOURCE_UID
+            model:
+              datasource: { type: influxdb, uid: INFLUX_DATASOURCE_UID }
+              query: 'from(bucket: "frost") |> range(start: v.timeRangeStart) |> filter(fn: (r) => r._measurement == "vineyard" and r._field == "frost_state") |> last() |> group()'
+              rawQuery: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              type: classic_conditions
+              conditions:
+                - evaluator: { params: [3.5], type: gt }
+                  operator: { type: and }
+                  query: { params: [A] }
+                  reducer: { params: [], type: max }
+                  type: query
+        isPaused: false
+
+      # Lead time matters more than the damage alarm itself: WARN is the line
+      # that gets someone out of bed with time to start equipment.
+      - uid: frost-warning
+        title: "frost WARNING: approaching the damage line"
+        condition: C
+        for: 5m
+        noDataState: NoData
+        execErrState: Error
+        annotations:
+          summary: "a node crossed the stage warn line; frost line is next, prep equipment"
+        labels:
+          severity: warning
+          class: frost
+        data:
+          - refId: A
+            relativeTimeRange: { from: 1800, to: 0 }
+            datasourceUid: INFLUX_DATASOURCE_UID
+            model:
+              datasource: { type: influxdb, uid: INFLUX_DATASOURCE_UID }
+              query: 'from(bucket: "frost") |> range(start: v.timeRangeStart) |> filter(fn: (r) => r._measurement == "vineyard" and r._field == "frost_state") |> last() |> group()'
+              rawQuery: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              type: classic_conditions
+              conditions:
+                - evaluator: { params: [2.5], type: gt }
+                  operator: { type: and }
+                  query: { params: [A] }
+                  reducer: { params: [], type: max }
+                  type: query
+        isPaused: false
+
+      # ---- sprinkler window: the decision wet bulb actually governs ----
+      # Mirrors SPRK_GO_C in the base firmware. Separate from the frost rules on
+      # purpose: this is "start irrigation now", not "tissue is dying".
+      - uid: frost-sprinkler-window
+        title: "sprinkler window: wet bulb at or below +1 C"
+        condition: C
+        for: 0s
+        noDataState: NoData
+        execErrState: Error
+        annotations:
+          summary: "wet bulb reached the overhead-irrigation start line; starting later overcools tissue"
+        labels:
+          severity: warning
+          class: sprinkler
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: INFLUX_DATASOURCE_UID
+            model:
+              datasource: { type: influxdb, uid: INFLUX_DATASOURCE_UID }
+              query: 'from(bucket: "frost") |> range(start: v.timeRangeStart) |> filter(fn: (r) => r._measurement == "vineyard" and r._field == "wet_bulb_c") |> last() |> group()'
+              rawQuery: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: { type: __expr__, uid: __expr__ }
+              type: classic_conditions
+              conditions:
+                - evaluator: { params: [1.0], type: lt }
+                  operator: { type: and }
+                  query: { params: [A] }
+                  reducer: { params: [], type: min }
+                  type: query
+        isPaused: false

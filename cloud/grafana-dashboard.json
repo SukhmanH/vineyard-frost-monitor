@@ -1,0 +1,174 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_INFLUX",
+      "label": "InfluxDB",
+      "type": "datasource",
+      "pluginId": "influxdb"
+    }
+  ],
+  "title": "Vineyard frost monitor",
+  "uid": "vineyard-frost",
+  "schemaVersion": 39,
+  "editable": true,
+  "time": { "from": "now-24h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "bucket",
+        "type": "constant",
+        "current": { "text": "frost", "value": "frost" },
+        "hide": 2
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Air temp vs wet bulb per node",
+      "description": "The gap between the lines is wet-bulb depression: sprinkler risk on dry nights.",
+      "gridPos": { "x": 0, "y": 0, "w": 16, "h": 10 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "celsius",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null },
+              { "color": "yellow", "value": -1 },
+              { "color": "red", "value": 0 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "influxdb", "uid": "${DS_INFLUX}" },
+          "query": "from(bucket: \"${bucket}\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"vineyard\" and r._field == \"temp_c\")\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> yield(name: \"air\")",
+          "rawQuery": true
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "influxdb", "uid": "${DS_INFLUX}" },
+          "query": "from(bucket: \"${bucket}\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"vineyard\" and r._field == \"wet_bulb_c\")\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> yield(name: \"wet bulb\")",
+          "rawQuery": true
+        }
+      ],
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "min"] } }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Worst current reading (all nodes)",
+      "gridPos": { "x": 16, "y": 0, "w": 8, "h": 5 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "celsius",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 0.5 },
+              { "color": "red", "value": -0.5 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "influxdb", "uid": "${DS_INFLUX}" },
+          "query": "from(bucket: \"${bucket}\")\n  |> range(start: -30m)\n  |> filter(fn: (r) => r._measurement == \"vineyard\" and (r._field == \"temp_c\" or r._field == \"wet_bulb_c\"))\n  |> last()\n  |> group()\n  |> min()",
+          "rawQuery": true
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Sensor faults seen in last hour",
+      "description": "flags bit0. Nonzero = node alive, measurement untrustworthy.",
+      "gridPos": { "x": 16, "y": 5, "w": 8, "h": 5 },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": { "0": { "text": "OK", "color": "green" }, "1": { "text": "FAULTS", "color": "red" } }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "influxdb", "uid": "${DS_INFLUX}" },
+          "query": "from(bucket: \"${bucket}\")\n  |> range(start: -1h)\n  |> filter(fn: (r) => r._measurement == \"vineyard\" and r._field == \"flags\")\n  |> max()",
+          "rawQuery": true
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Battery per node",
+      "unit": "millivolt",
+      "gridPos": { "x": 0, "y": 10, "w": 12, "h": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "min": 3000,
+          "max": 4400,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 3400 },
+              { "color": "green", "value": 3700 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "influxdb", "uid": "${DS_INFLUX}" },
+          "query": "from(bucket: \"${bucket}\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"vineyard\" and r._field == \"battery_mv\")\n  |> aggregateWindow(every: 10m, fn: mean, createEmpty: false)",
+          "rawQuery": true
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "state-timeline",
+      "title": "Reporting gaps by node (silence detection aid)",
+      "gridPos": { "x": 12, "y": 10, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "influxdb", "uid": "${DS_INFLUX}" },
+          "query": "from(bucket: \"${bucket}\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"vineyard\" and r._field == \"seq\")\n  |> aggregateWindow(every: 15m, fn: count, createEmpty: true)\n  |> fill(usePrevious: true)",
+          "rawQuery": true
+        }
+      ],
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom" },
+        "valueMappings": [
+          {
+            "type": "range",
+            "options": { "from": 0, "to": 0, "result": { "text": "SILENT", "color": "red" } }
+          },
+          {
+            "type": "range",
+            "options": { "from": 1, "to": 999, "result": { "text": "ok", "color": "green" } }
+          }
+        ]
+      }
+    }
+  ]
+}

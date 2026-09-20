@@ -5,6 +5,7 @@
 
 # Secrets - never commit
 firmware/base_node/include/secrets.h
+firmware/sensor_node/include/ota_config.h
 
 # Editor
 .vscode/.browse.c_cpp.db*

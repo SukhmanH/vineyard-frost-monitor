@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  cppcheck:
+    runs-on: ubuntu-latest
+    # non-blocking until the baseline is confirmed clean on CI; flip
+    # continue-on-error off once the first run is triaged
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y cppcheck
+      - name: Static analysis (both firmwares)
+        run: |
+          cppcheck --enable=warning,performance,portability \
+            --std=c++11 --language=c++ --error-exitcode=1 \
+            -I firmware/shared \
+            --suppress=missingIncludeSystem --suppress=unusedFunction \
+            firmware/base_node/src firmware/sensor_node/src
+
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { dir: firmware/sensor_node, args: run }
+          - { dir: firmware/sensor_node, args: "run -e esp32dev_field" }
+          - { dir: firmware/base_node,   args: run }
+          - { dir: firmware/base_node,   args: "run -e esp32dev_field" }
+          - { dir: firmware/test_psychrometrics, args: test }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PlatformIO
+        run: pip install platformio
+      - name: Stub secrets for base build
+        if: contains(matrix.dir, 'base_node')
+        run: cp firmware/base_node/include/secrets.h.example firmware/base_node/include/secrets.h
+      # Without this the sensor builds with OTA_ENABLED 0 and the whole
+      # maybeRunOta() body is preprocessed away, so CI never compiles it.
+      - name: Stub ota_config for sensor build
+        if: contains(matrix.dir, 'sensor_node')
+        run: cp firmware/sensor_node/include/ota_config.h.example firmware/sensor_node/include/ota_config.h
+      - name: Run
+        run: pio ${{ matrix.args }} -d ${{ matrix.dir }}

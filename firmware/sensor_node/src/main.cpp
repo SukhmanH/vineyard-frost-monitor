@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <esp_adc_cal.h>
 #include <Wire.h>
 #include <Preferences.h>
 #include <WiFi.h>
@@ -69,6 +70,20 @@ static uint8_t myVineyard = 0;
 #define SHT4X_ADDR         0x44
 #define SHT4X_READ_RETRIES 3
 
+// DS18B20 ground probe wiring
+//   red    -> 3V3
+//   black  -> GND
+//   yellow -> DQ   (GPIO 4), 4.7k pull-up from DQ to 3V3
+// Parasite power is deliberately not used: it needs a strong bus pull-up
+// during conversion and is the usual cause of flaky reads on long runs.
+#define DS18B20_PIN        4
+#define DS18B20_RETRIES    3
+// 12-bit conversion is 750 ms worst case (datasheet t_CONV). That is awake
+// time on every wake, so the probe runs at 11-bit: 375 ms for 0.125 C, still
+// far finer than the 0.5 C decisions this feeds.
+#define DS18B20_RES_BITS   11
+#define DS18B20_CONV_MS    400
+
 RTC_DATA_ATTR static uint32_t bootCount = 0;
 RTC_DATA_ATTR static uint16_t txSeq = 0;   // survives deep sleep; base derives loss from gaps
 
@@ -124,6 +139,177 @@ static bool readSHT4xOnce(float &t_c, float &rh_pct) {
   if (rh_pct > 100.0f) rh_pct = 100.0f;
   if (rh_pct <   0.0f) rh_pct =   0.0f;
   return true;
+}
+
+// ---- battery sense ----
+//
+// Raw analogRead on the ESP32 is markedly nonlinear near both rails, enough
+// to swamp the differences this needs to resolve on a flat LiFePO4 curve, so
+// the factory eFuse calibration is applied. Boards with no burned-in Vref
+// fall back to the 1100 mV design default, which is why the characterisation
+// result is logged once: a node reading DEFAULT_VREF is a node whose battery
+// numbers carry an extra few percent of error.
+static uint16_t readBatteryMv() {
+  static esp_adc_cal_characteristics_t cal;
+  static bool calDone = false;
+  if (!calDone) {
+    analogSetPinAttenuation(BATT_ADC_PIN, ADC_11db);   // ~0-2500 mV usable at the pin
+    esp_adc_cal_value_t src = esp_adc_cal_characterize(
+        ADC_UNIT_1, ADC_ATTEN_DB_11, ADC_WIDTH_BIT_12, 1100, &cal);
+    Serial.printf("batt: adc cal=%s\n",
+                  src == ESP_ADC_CAL_VAL_EFUSE_VREF ? "eFuse Vref"
+                : src == ESP_ADC_CAL_VAL_EFUSE_TP   ? "eFuse two-point"
+                                                    : "default 1100mV");
+    calDone = true;
+  }
+
+  // Median, not mean: a single outlier sample should not move the result at
+  // all, and the ADC does produce them.
+  uint32_t v[BATT_ADC_SAMPLES];
+  for (uint8_t i = 0; i < BATT_ADC_SAMPLES; i++) {
+    v[i] = esp_adc_cal_raw_to_voltage(analogRead(BATT_ADC_PIN), &cal);
+    delayMicroseconds(200);
+  }
+  for (uint8_t i = 1; i < BATT_ADC_SAMPLES; i++) {      // insertion sort, n is tiny
+    uint32_t k = v[i];
+    int8_t j = i - 1;
+    while (j >= 0 && v[j] > k) { v[j + 1] = v[j]; j--; }
+    v[j + 1] = k;
+  }
+  uint32_t pinMv = v[BATT_ADC_SAMPLES / 2];
+
+  // Undo the divider. Integer math throughout: this runs on every wake and a
+  // float here buys nothing at millivolt resolution.
+  uint32_t mv = pinMv * (BATT_DIV_HIGH_OHMS + BATT_DIV_LOW_OHMS) / BATT_DIV_LOW_OHMS;
+  if (mv > UINT16_MAX) mv = UINT16_MAX;
+  return (uint16_t)mv;
+}
+
+// ---- DS18B20 1-Wire ----
+//
+// Bit-banged rather than pulling in OneWire+DallasTemperature: the protocol is
+// three primitives, and a library would add a dependency plus its own timing
+// assumptions for no gain. Timings are Maxim DS18B20 datasheet, standard speed.
+// Interrupts are masked per time-critical slot only, so WiFi/ESP-NOW housekeeping
+// is not starved across a whole 400 ms conversion.
+
+static bool dsReset() {
+  pinMode(DS18B20_PIN, OUTPUT_OPEN_DRAIN);
+  digitalWrite(DS18B20_PIN, HIGH);
+  delayMicroseconds(10);
+  noInterrupts();
+  digitalWrite(DS18B20_PIN, LOW);         // master reset pulse, >= 480 us
+  delayMicroseconds(480);
+  digitalWrite(DS18B20_PIN, HIGH);        // release, wait for presence pulse
+  delayMicroseconds(70);
+  bool present = (digitalRead(DS18B20_PIN) == LOW);
+  interrupts();
+  delayMicroseconds(410);                 // finish the 480 us recovery window
+  return present;
+}
+
+static void dsWriteBit(bool b) {
+  noInterrupts();
+  digitalWrite(DS18B20_PIN, LOW);
+  delayMicroseconds(b ? 8 : 65);          // write-1 is a short low, write-0 a long one
+  digitalWrite(DS18B20_PIN, HIGH);
+  interrupts();
+  delayMicroseconds(b ? 62 : 5);          // pad both cases past a 70 us slot
+}
+
+static bool dsReadBit() {
+  noInterrupts();
+  digitalWrite(DS18B20_PIN, LOW);
+  delayMicroseconds(2);                   // initiate the read slot, >= 1 us
+  digitalWrite(DS18B20_PIN, HIGH);        // release; 4.7k pull-up drags it up
+  // The slave holds its bit for only 15 us from the FALLING edge, and the RC
+  // rise through the pull-up eats into that. Sampling at ~9 us total leaves
+  // margin on both sides; sampling near 13 us reads the line after the slave
+  // has let go, which yields plausible-looking garbage that still passes CRC.
+  delayMicroseconds(7);
+  bool b = (digitalRead(DS18B20_PIN) == HIGH);
+  interrupts();
+  delayMicroseconds(55);                  // finish the 60 us slot + 1 us recovery
+  return b;
+}
+
+static void dsWrite(uint8_t v) {
+  for (uint8_t i = 0; i < 8; i++) dsWriteBit(v & (1 << i));   // LSB first
+}
+
+static uint8_t dsRead() {
+  uint8_t v = 0;
+  for (uint8_t i = 0; i < 8; i++) if (dsReadBit()) v |= (1 << i);
+  return v;
+}
+
+// Dallas/Maxim CRC-8, poly x^8+x^5+x^4+1. Same role as the SHT40 CRC: a bad
+// probe or a marginal cable shows up as a rejected read, not a wrong number.
+static uint8_t dsCrc8(const uint8_t *d, uint8_t len) {
+  uint8_t crc = 0;
+  while (len--) {
+    uint8_t b = *d++;
+    for (uint8_t i = 0; i < 8; i++) {
+      uint8_t mix = (crc ^ b) & 0x01;
+      crc >>= 1;
+      if (mix) crc ^= 0x8C;
+      b >>= 1;
+    }
+  }
+  return crc;
+}
+
+// Single-drop bus: SKIP ROM addresses the only device, so no ROM search is
+// needed. A second probe on this pin would require real addressing.
+static bool readDS18B20Once(float &t_c) {
+  if (!dsReset()) return false;
+  dsWrite(0xCC);                          // SKIP ROM
+  dsWrite(0x4E);                          // WRITE SCRATCHPAD
+  dsWrite(0x00);                          // TH, unused
+  dsWrite(0x00);                          // TL, unused
+  dsWrite((uint8_t)(((DS18B20_RES_BITS - 9) << 5) | 0x1F));   // config register
+
+  if (!dsReset()) return false;
+  dsWrite(0xCC);
+  dsWrite(0x44);                          // CONVERT T
+  delay(DS18B20_CONV_MS);
+
+  if (!dsReset()) return false;
+  dsWrite(0xCC);
+  dsWrite(0xBE);                          // READ SCRATCHPAD
+  uint8_t sp[9];
+  for (uint8_t i = 0; i < 9; i++) sp[i] = dsRead();
+  if (dsCrc8(sp, 8) != sp[8]) return false;
+
+  // Bytes 5 and 7 are datasheet-fixed (0xFF, 0x10); byte 6 is reserved and
+  // varies. A marginal bus that happens to satisfy CRC-8 will rarely also
+  // land these, so they are a cheap second opinion on bus health.
+  if (sp[5] != 0xFF || sp[7] != 0x10) return false;
+
+  // Config register must read back what we wrote, or we are not talking to a
+  // DS18B20 at the timing we think we are.
+  if ((sp[4] & 0x60) != (uint8_t)((DS18B20_RES_BITS - 9) << 5)) return false;
+
+  int16_t raw = (int16_t)(((uint16_t)sp[1] << 8) | sp[0]);
+  // 85.0 C is the power-on scratchpad default: a conversion that never ran.
+  // Treat it as a failure unless the bus genuinely reads 85, which a buried
+  // ground probe will not.
+  if (raw == 0x0550) return false;
+  t_c = (float)raw / 16.0f;
+  if (t_c < -55.0f || t_c > 125.0f) return false;    // outside datasheet range
+  return true;
+}
+
+static bool readGroundTemp(float &t_c) {
+  for (uint8_t i = 0; i < DS18B20_RETRIES; i++) {
+    if (readDS18B20Once(t_c)) {
+      Serial.printf("ground: T=%.2fC%s\n", t_c, i ? " (retry)" : "");
+      return true;
+    }
+    Serial.printf("ground: read fail (attempt %u/%u)\n", i + 1, DS18B20_RETRIES);
+    delay(20);
+  }
+  return false;
 }
 
 // Unwedge a slave stuck holding SDA low (mid-frame glitch, brownout): free
@@ -232,7 +418,7 @@ void goToSleep() {
 static void maybeRunOta(uint16_t battery_mv) {
 #if OTA_ENABLED
   if (!(bootCount == 1 || bootCount % OTA_CHECK_CYCLES == 0)) return;
-  if (battery_mv < 3500) {
+  if (battery_mv < BATT_OTA_MIN_MV) {
     Serial.printf("ota: skipped, battery %umV too low\n", battery_mv);
     return;
   }
@@ -423,11 +609,24 @@ void setup() {
                   out.dew_point_c, out.wet_bulb_c,
                   out.temperature_c - out.wet_bulb_c);
   }
-  out.battery_mv     = 3900;          // placeholder until ADC divider is wired
+  out.battery_mv     = readBatteryMv();
   out.seq            = txSeq++;
   out.flags          = sensorOk ? 0 : PKT_FLAG_SENSOR_FAIL;
+  if (out.battery_mv <= BATT_LOW_MV) out.flags |= PKT_FLAG_BATT_LOW;
   out.timestamp      = 0;             // base stamps on receive
   out.packet_version = SENSOR_PACKET_VERSION;
+
+  // Ground probe is independent of the SHT40: a dead DS18B20 must not suppress
+  // an otherwise good air reading, and vice versa, so each carries its own flag.
+  float g_c;
+  if (readGroundTemp(g_c)) {
+    out.ground_temp_x100 = (int16_t)lroundf(g_c * 100.0f);
+  } else {
+    out.ground_temp_x100 = GROUND_TEMP_INVALID;
+    out.flags |= PKT_FLAG_GROUND_FAIL;
+  }
+  out.fw_version     = SENSOR_FW_VERSION;
+  out.reserved       = 0;
   if (!sensorOk) Serial.println("sensor: sending fault packet");
 
   WiFi.mode(WIFI_STA);

@@ -1,7 +1,12 @@
-# Schema v4 design (NOT APPLIED)
+# Schema v4 design (APPLIED 2026-09-19)
 
-Design only. The bump ships when there is a second wire-format need or a
-third node exists, whichever comes first, and both firmwares flash together.
+APPLIED. Bundled ground_temp_x100 + fw_version in one bump rather than
+spending v4 on the DS18B20 alone. RSSI stayed rejected (see alternatives).
+
+Implementation note not in the original design: v3 signed its own 28-byte
+prefix, v4 signs 32, so the base must verify each frame against the length
+its SENDER hashed. packet_auth_verify_len() exists for that. Verifying a v3
+frame against the v4 offset rejects every legitimate old frame as a forgery.
 
 ## Goals
 

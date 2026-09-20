@@ -36,12 +36,22 @@ static inline void packet_auth_sign(SensorPacket &pkt) {
 }
 
 // Constant-shape compare: same work whether the first byte matches or not.
-static inline bool packet_auth_verify(const SensorPacket &pkt) {
+//
+// signed_len is how many leading bytes the SENDER hashed. It equals
+// offsetof(SensorPacket, auth) for a current-version frame, but a v3 node
+// signed only its own shorter prefix, so the base passes that length while
+// migrating. Getting this wrong rejects every legitimate frame from an
+// older node, so it is explicit rather than inferred.
+static inline bool packet_auth_verify_len(const SensorPacket &pkt, size_t signed_len) {
     const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
     uint8_t mac[32];
     mbedtls_md_hmac(md, PACKET_HMAC_KEY, sizeof(PACKET_HMAC_KEY),
-                    (const uint8_t *)&pkt, offsetof(SensorPacket, auth), mac);
+                    (const uint8_t *)&pkt, signed_len, mac);
     uint8_t d = 0;
     for (uint8_t i = 0; i < SENSOR_AUTH_LEN; i++) d |= mac[i] ^ pkt.auth[i];
     return d == 0;
+}
+
+static inline bool packet_auth_verify(const SensorPacket &pkt) {
+    return packet_auth_verify_len(pkt, offsetof(SensorPacket, auth));
 }

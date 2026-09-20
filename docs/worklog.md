@@ -405,3 +405,304 @@ the node-role commissioning step the checklist was missing entirely.
 Build status: n/a.
 
 Not included: newideas.md (user scratch file, left untracked by choice).
+
+---
+
+## 2026-09-19 Bench session: channel fix, hardware bring-up, schema v4 applied
+
+### Learned (verified on hardware this session)
+
+First end-to-end verification on real boards. Everything below was reasoned or
+build-only before today:
+
+- ESP-NOW link, HMAC auth, SHT40 read, psychrometrics, Influx POST: all work.
+  Base logged `RX ... T=26.77C RH=62.7% Td=19.06C Tw=21.38C` with seq
+  incrementing and `lost=0`, and `POST: 204 OK (226 bytes)`.
+  Td < Tw < T ordering at 63% RH is consistent, so the Magnus/psychrometric
+  path produces sane numbers on device, not just non-NaN ones.
+- Fault-packet path works as designed: with the DS18B20 absent the SHT40 also
+  failed (`i2cRead returned Error 263` = ESP_ERR_TIMEOUT), the node retried 3x,
+  sent a flagged NaN packet, and the base rendered it without crashing.
+- NODE_ID_UNSET path works: unprovisioned node transmits as 255, base renders
+  `node=??` and keeps it out of the liveness table. Still unprovisioned as of
+  session end; `node 0` was never successfully sent.
+
+### Changed
+
+1. ESPNOW_CHANNEL 1 -> 9 (site_config.h). The site router (TP-Link, LAN
+   192.168.68.1) auto-selected ch9; the base follows the router, sleeping nodes
+   cannot, so RX was dead. User could not locate the channel setting in the
+   router UI, so the firmware moved instead.
+2. Schema v4 applied, bundling ground_temp_x100 + fw_version (see
+   docs/schema-v4.md). DS18B20 driver added to the sensor node.
+
+### Evidence
+
+- All four envs build green (esp32dev + esp32dev_field, both projects).
+- static_assert(sizeof(SensorPacket) == 48) compiles, so the packed layout is
+  exactly as designed: 28 v3 bytes + 2 + 1 + 1 + 16 auth.
+- Channel fix verified on hardware: `READY ... channel 9`, no WARN, real RX.
+
+### Uncertain / UNVERIFIED-ON-HARDWARE
+
+- The entire v4 change. Written and compiled after the boards were last
+  flashed; no v4 frame has ever been on air.
+- DS18B20 driver: bit-banged 1-Wire, timings from the Maxim datasheet, never
+  run against a real probe. Ice-bath validation still owed.
+- The v3-acceptance branch in the base. Its correctness depends on
+  packet_auth_verify_len being given the sender's signed length; reasoned, not
+  observed, because no v3 node will exist again once both boards are reflashed.
+  Worth testing deliberately before trusting it in a mixed-version field.
+
+### Failed and why
+
+- Two attempts to patch main.cpp via bash heredoc corrupted C string literals:
+  the shell collapsed backslash-n into real newlines inside Serial.printf
+  strings, producing "missing terminating character" on four lines. Fixed by
+  writing the patch script to a file instead of piping it through a heredoc.
+  Lesson: heredoc + Python + C escapes is three escaping layers, use a file.
+
+### Next investigation
+
+1. Provision the node id (`node 0`) - blocks per-node tracking and inversion
+   delta, both of which read as empty right now.
+2. Flash v4 to both boards and confirm ground temp appears end to end.
+3. Ice-bath drill for the DS18B20 (docs/deployment-checklist.md).
+4. Pin the router channel. ch9 in firmware matches the router today, but
+   TP-Link re-runs auto-selection on reboot, which silently kills RX.
+   This replaces "fixed ch1" in the assumption list; the assumption was not
+   that ch1 was right, it was that the router would hold still.
+
+### Current top priority
+
+Pinning the router channel, not more firmware. The link is one router reboot
+away from dying silently, and the failure mode is a frost night with no data.
+
+---
+
+## AWAITING APPROVAL
+
+### D1 firmware: ESP-NOW channel 1 -> 9 to match site router
+
+Commit message:
+
+    firmware: move ESP-NOW to channel 9 to match site router
+
+    The base follows the router's channel once associated; deep-sleeping
+    sensor nodes cannot, so the two must agree by construction. The site
+    router auto-selected ch9 and its UI did not expose a manual channel
+    setting, so the firmware moves rather than the router.
+
+    This is a workaround, not a fix. Auto-channel selection re-runs on
+    router reboot, so RX can die silently at any time. Pinning the router
+    to a fixed channel remains the real answer.
+
+    Verified on hardware: base and node both on ch9, packets received,
+    Influx POST 204.
+
+Files:
+- firmware/shared/site_config.h (M): ESPNOW_CHANNEL 1 -> 9, one line.
+
+Build status: all four envs green (esp32dev + esp32dev_field, both projects).
+Flash ordering: BOTH boards together. A node on ch1 and a base on ch9 do not
+talk. Already flashed and verified this session.
+
+### D2 firmware: apply schema v4 (ground probe + fw_version)
+
+Commit message:
+
+    firmware: apply schema v4 with DS18B20 ground probe and fw_version
+
+    Frost forms at ground level first, so a probe at the canopy floor gives
+    earlier warning than the SHT40 at 1.5 m. Bundled with fw_version rather
+    than spending the bump on one field, per docs/schema-v4.md.
+
+    SensorPacket grows 44 -> 48 bytes: int16 ground_temp_x100 (0.01 C steps,
+    GROUND_TEMP_INVALID sentinel), uint8 fw_version, uint8 reserved.
+
+    The base accepts both 44- and 48-byte frames during the rollout so it can
+    be flashed first and nodes migrated one at a time. v3 signed its own
+    28-byte prefix and v4 signs 32, so verification now takes the sender's
+    signed length explicitly; using the v4 offset for a v3 frame would reject
+    every legitimate old frame as a forgery.
+
+    DS18B20 is bit-banged 1-Wire on GPIO4 rather than pulling in a library:
+    the protocol is three primitives and a library adds its own timing
+    assumptions. 11-bit resolution (0.125 C, 400 ms) keeps awake time down;
+    the 0.5 C decisions this feeds do not need 12-bit. Reads are CRC-8
+    checked and retried like the SHT40, and the 85.0 C power-on default is
+    treated as a failed conversion.
+
+    UNVERIFIED ON HARDWARE: no v4 frame has been on air and the DS18B20
+    driver has never met a real probe.
+
+Files:
+- firmware/shared/sensor_packet.h (M): v4 fields, VERSION 4,
+  SENSOR_PACKET_V3_SIZE, PKT_FLAG_GROUND_FAIL, GROUND_TEMP_INVALID,
+  static_assert 44 -> 48.
+- firmware/shared/packet_auth.h (M): packet_auth_verify_len(); the existing
+  packet_auth_verify() delegates to it, so no other call site changes.
+- firmware/sensor_node/src/main.cpp (M): DS18B20 driver (reset/read/write
+  primitives, Dallas CRC-8, scratchpad read), readGroundTemp() retry wrapper,
+  populates the three new packet fields.
+- firmware/base_node/src/main.cpp (M): dual-length RX gate, v3 field
+  back-fill, length-correct auth verify, ground temp on the RX serial line
+  and TFT-adjacent log, ground_temp_c + fw_version in both Influx line
+  builders (field omitted when invalid, since line protocol has no NaN).
+- docs/schema-v4.md (M): NOT APPLIED -> APPLIED, plus the auth-length note
+  that the original design missed.
+
+Build status: all four envs green. static_assert confirms the 48-byte layout.
+
+Flash ordering: base FIRST (it accepts both lengths), then the sensor node.
+Flashing the node first leaves it sending 48-byte frames to a base that only
+accepts 44, and every frame is dropped at the length gate.
+
+Not included: the node-id provisioning step (`node 0`), which is a runtime
+NVS action, not a code change.
+
+---
+
+## 2026-09-20 Bench session 2: v4 verified on hardware, 1-Wire timing bug, battery ADC
+
+Supersedes the UNVERIFIED caveats in the 2026-09-19 entry. Everything v4
+claimed as reasoned-only has now been observed on real boards.
+
+### Learned
+
+- Schema v4 works end to end: base logs `ver=4 fw=1`, ground temp renders,
+  and Influx accepts the new fields (`POST: 204 OK`). InfluxDB's field list
+  shows ground_temp_c and fw_version alongside the v3 fields.
+- The DS18B20 driver shipped yesterday was WRONG in a way that compiled,
+  passed CRC, and produced believable numbers. First bench run gave
+  gnd = 12.38, 11.13, 3.25, -0.25, -5.25, -8.25, ... while the SHT40 sat
+  steady at 27.7 C. Root cause: the read slot sampled ~13 us after the
+  falling edge. The DS18B20 holds its bit for only 15 us, and the RC rise
+  through the 4.7k pull-up eats into that, so the sample landed after the
+  slave released the line. Dallas CRC-8 is 8 bits, so garbage passed often
+  enough to look like data.
+  Fix: sample at ~9 us, widen the write-1 slot 6 -> 8 us for Arduino HAL
+  call overhead, and validate the scratchpad's datasheet-fixed bytes
+  (sp[5]==0xFF, sp[7]==0x10) plus the config register readback rather than
+  trusting CRC alone. After the fix: gnd=25.38 C steady across a dozen reads
+  against 24.95 C air, and an unplugged probe now reports honest read
+  failures instead of numbers.
+  Lesson worth keeping: an 8-bit CRC is not a correctness oracle on a
+  marginal bus. Check what the protocol guarantees is constant.
+- Battery ADC works. eFuse Vref calibration is present on this chip
+  (`batt: adc cal=eFuse Vref`). Divider on GPIO34 reads 3138-3312 mV against
+  a 3V3 rail, spread consistent with ADC noise at this scale.
+- The OTA battery gate fired correctly for the first time:
+  `ota: skipped, battery 284mV too low`. It had been inert for the entire
+  project, because battery_mv was hardcoded to 3900 and never below 3500.
+
+### Changed
+
+1. DS18B20 1-Wire read/write slot timings + scratchpad validation.
+2. Battery sensing: calibrated ADC read on GPIO34 (esp_adc_cal, median of 9),
+   replacing the hardcoded 3900 placeholder.
+3. LiFePO4 thresholds in site_config.h. This resolves the standing backlog
+   assumption about the OTA gate: 3500 mV was a Li-ion number and sits ABOVE
+   a 1S LiFePO4's normal 3.3 V plateau, so it would have refused OTA on a
+   healthy cell for the node's entire service life. Now 3100 mV, below the
+   plateau and above the ~3.0 V knee. Confirmed against the BOM (TP5000 in
+   3.6 V mode, Soshine LiFePO4 18650).
+4. PKT_FLAG_BATT_LOW so a cell at the knee is visible server-side.
+
+### Evidence
+
+- All four envs green after every step.
+- gnd steady at 25.38 C vs 24.95 C air, a plausible sensor-to-sensor offset,
+  where the pre-fix driver wandered over a 20 C range in 90 seconds.
+- bat 3138-3312 mV on a known 3V3 rail through a 1:1 divider.
+
+### Uncertain
+
+- Divider is 4.7k/4.7k, BENCH ONLY. ~350 uA continuous, which on a 1800 mAh
+  cell is roughly a 4-month self-drain and would dominate the power budget.
+  Must become 220k before anything runs on a battery.
+- Power budget estimate: ~14 months on a full cell at the 10 min field
+  cadence, after cold derate, BMS quiescent and TX retry margin. This rests
+  almost entirely on an ASSUMED 20 uA deep-sleep current. Dev boards often
+  draw 1-10 mA because of onboard regulators and USB-serial chips, which
+  would cut this to weeks. One measurement collapses most of the uncertainty
+  and none has been taken.
+- The v3-acceptance branch in the base is still unobserved. No v3 node exists
+  any more, so exercising it needs a deliberately downgraded node.
+- Ice-bath calibration for the DS18B20 still owed.
+- Breadboard divider joint failed open once mid-session (seven consecutive
+  284 mV reads, the floating-pin value, until reseated). Solder before any
+  enclosure work.
+
+### Failed and why
+
+- Three separate main.cpp patches corrupted C string literals: a bash
+  heredoc collapsed backslash-n into real newlines inside Serial.printf
+  strings. Each produced "missing terminating character" and a failed build.
+  Fixed by writing patch scripts to files rather than piping heredocs.
+  Heredoc + Python + C escapes is three escaping layers; use a file.
+
+### Next investigation
+
+1. Provision the node id. Still unset after several attempts, because the
+   command kept going to the base node's serial, which has no `node` command.
+   Everything still reads node=??, inv=--, top=never/0.
+2. Measure real deep-sleep current. Largest single unknown in the project.
+3. Swap to 220k divider, solder the joint.
+4. Pin the router channel. ch9 in firmware matches the router today; TP-Link
+   re-runs auto-selection on reboot and the link dies silently.
+5. Ice-bath drill for the ground probe.
+
+### Current top priority
+
+Deep-sleep current measurement. Every battery and solar-sizing claim in this
+project currently rests on an assumed number, and backlog item 11 cannot be
+answered honestly without it.
+
+---
+
+## AWAITING APPROVAL
+
+### D3 firmware: fix DS18B20 1-Wire read timing, add battery sensing
+
+Commit message:
+
+    firmware: fix DS18B20 read timing, add calibrated battery sensing
+
+    The 1-Wire read slot sampled ~13 us after the falling edge. The DS18B20
+    presents each bit for only 15 us and the RC rise through the 4.7k
+    pull-up eats into that window, so the sample landed after the slave had
+    released the line. The result passed Dallas CRC-8 often enough to look
+    like real data: ground temp wandered from +12 C to -8 C while the SHT40
+    held steady. Sample at ~9 us instead, widen the write-1 slot for Arduino
+    HAL call overhead, and validate the scratchpad's datasheet-fixed bytes
+    and config readback rather than trusting an 8-bit CRC on a marginal bus.
+
+    Battery voltage was hardcoded to 3900 mV, which also made the OTA
+    brownout gate inert for the whole project. Read it properly: calibrated
+    ADC on GPIO34 (ADC1, since ADC2 is unusable while WiFi is up), median of
+    nine samples, eFuse Vref applied.
+
+    Thresholds are LiFePO4, matching the deployment BOM. The old 3500 mV OTA
+    gate was a Li-ion figure that sits above a 1S LiFePO4's 3.3 V plateau and
+    would have refused OTA on a healthy cell for its entire service life.
+
+    Verified on hardware: ground 25.38 C steady against 24.95 C air, battery
+    3138-3312 mV on a 3V3 rail, and the gate correctly refusing at 284 mV.
+
+Files:
+- firmware/sensor_node/src/main.cpp (M): read/write slot timings, scratchpad
+  validation, readBatteryMv() with esp_adc_cal, populates battery_mv.
+- firmware/shared/site_config.h (M): BATT_* config block, LiFePO4 thresholds,
+  4.7k divider values marked BENCH ONLY with the 220k replacement named.
+- firmware/shared/sensor_packet.h (M): PKT_FLAG_BATT_LOW.
+- firmware/base_node/src/main.cpp (M): no functional change, rebuilt against
+  the shared headers.
+- docs/worklog.md (M), docs/schema-v4.md (M).
+
+Build status: all four envs green.
+Flash ordering: both boards, shared headers changed. Already flashed and
+verified this session.
+
+Known-unfinished, deliberately: the 4.7k divider is bench-only and must
+become 220k before battery operation.

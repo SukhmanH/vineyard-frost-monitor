@@ -539,16 +539,41 @@ uint32_t lastRxMs = 0;
 
 void onReceive(const uint8_t *mac_addr, const uint8_t *data, int len) {
   lastRxMs = millis();
-  if (len != sizeof(SensorPacket)) {
-    Serial.printf("Bad packet len=%d expected=%u\n", len, (unsigned)sizeof(SensorPacket));
+
+  // v3 -> v4 rollout: accept both wire sizes so the base can be flashed first
+  // and nodes migrated one at a time (docs/schema-v4.md). A short v3 frame is
+  // zero-extended, then the absent fields take their invalid markers so nothing
+  // downstream mistakes a missing ground probe for a real 0.00 C.
+  // Drop the v3 branch once every node reports a fw_version.
+  bool isV3 = (len == SENSOR_PACKET_V3_SIZE);
+  if (len != (int)sizeof(SensorPacket) && !isV3) {
+    Serial.printf("Bad packet len=%d expected=%u or %u\n", len,
+                  (unsigned)sizeof(SensorPacket), (unsigned)SENSOR_PACKET_V3_SIZE);
     return;
   }
-  memcpy(&incoming, data, sizeof(incoming));
+  incoming = SensorPacket{};
+  memcpy(&incoming, data, (size_t)len);
+
+  // A v3 frame carries auth[] where v4 keeps ground/fw, so lift it into place
+  // before verification, which hashes every byte preceding auth[].
+  if (isV3) {
+    uint8_t v3auth[SENSOR_AUTH_LEN];
+    memcpy(v3auth, data + (SENSOR_PACKET_V3_SIZE - SENSOR_AUTH_LEN), SENSOR_AUTH_LEN);
+    incoming.ground_temp_x100 = GROUND_TEMP_INVALID;
+    incoming.fw_version       = 0;
+    incoming.reserved         = 0;
+    incoming.flags           |= PKT_FLAG_GROUND_FAIL;
+    memcpy(incoming.auth, v3auth, SENSOR_AUTH_LEN);
+  }
 
   // Unauthenticated frames are dropped whole: nothing they claim, node_id
   // included, can be trusted, so they never reach the buffer, the UI, the
   // liveness table, or the event log.
-  if (!packet_auth_verify(incoming)) {
+  // v3 signed its own 28-byte prefix, v4 signs 32. Verify against what the
+  // sender actually hashed, or every v3 frame reads as a forgery.
+  size_t signedLen = isV3 ? (SENSOR_PACKET_V3_SIZE - SENSOR_AUTH_LEN)
+                          : offsetof(SensorPacket, auth);
+  if (!packet_auth_verify_len(incoming, signedLen)) {
     Serial.printf("AUTH FAIL from %02X:%02X:%02X:%02X:%02X:%02X, dropped\n",
                   mac_addr[0], mac_addr[1], mac_addr[2],
                   mac_addr[3], mac_addr[4], mac_addr[5]);
@@ -1007,16 +1032,25 @@ size_t buildBatchPayload(const SensorPacket *pkts, const uint32_t *stamps,
     const SensorPacket &p = pkts[i];
     uint64_t tsNs = (uint64_t)stamps[i] * 1000000000ULL;
 
+    // Line protocol has no NaN, so an unread ground probe omits the field
+    // entirely rather than uploading a sentinel that would skew a mean.
+    char gnd[32] = "";
+    if (p.ground_temp_x100 != GROUND_TEMP_INVALID) {
+      snprintf(gnd, sizeof(gnd), ",ground_temp_c=%.2f", p.ground_temp_x100 / 100.0f);
+    }
+
     int w;
     if (p.flags & PKT_FLAG_SENSOR_FAIL) {
       // NaN is illegal in line protocol; fault rows carry liveness fields only
       w = snprintf(out + off, cap - off,
         "vineyard,vineyard_id=%u,node_id=%s "
-        "flags=%ui,battery_mv=%ui,packet_version=%ui,seq=%ui,lost=%ui "
+        "flags=%ui,battery_mv=%ui,packet_version=%ui,fw_version=%ui,"
+        "seq=%ui,lost=%ui%s "
         "%llu\n",
         (unsigned)p.vineyard_id, nodeName(p.node_id),
         (unsigned)p.flags, (unsigned)p.battery_mv, (unsigned)p.packet_version,
-        (unsigned)p.seq, (unsigned)losts[i],
+        (unsigned)p.fw_version,
+        (unsigned)p.seq, (unsigned)losts[i], gnd,
         (unsigned long long)tsNs);
     } else {
       // frost_state is the base's own verdict (1=OK 2=WATCH 3=WARN 4=FROST),
@@ -1032,14 +1066,14 @@ size_t buildBatchPayload(const SensorPacket *pkts, const uint32_t *stamps,
         "vineyard,vineyard_id=%u,node_id=%s "
         "temp_c=%.2f,humidity_pct=%.2f,dew_point_c=%.2f,wet_bulb_c=%.2f,"
         "wet_bulb_depression_c=%.2f,battery_mv=%ui,flags=%ui,packet_version=%ui,"
-        "seq=%ui,lost=%ui,frost_state=%ui,stage=%ui "
+        "fw_version=%ui,seq=%ui,lost=%ui,frost_state=%ui,stage=%ui%s "
         "%llu\n",
         (unsigned)p.vineyard_id, nodeName(p.node_id),
         p.temperature_c, p.humidity_pct, p.dew_point_c, p.wet_bulb_c,
         p.temperature_c - p.wet_bulb_c,
         (unsigned)p.battery_mv, (unsigned)p.flags, (unsigned)p.packet_version,
-        (unsigned)p.seq, (unsigned)losts[i],
-        (unsigned)classify(p.temperature_c), (unsigned)curStage,
+        (unsigned)p.fw_version, (unsigned)p.seq, (unsigned)losts[i],
+        (unsigned)classify(p.temperature_c), (unsigned)curStage, gnd,
         (unsigned long long)tsNs);
     }
     if (w < 0 || (size_t)w >= cap - off) break;   // row did not fit, not consumed
@@ -1302,10 +1336,13 @@ void loop() {
     newData = false;
     portEXIT_CRITICAL(&bufMux);
 
+    char gndStr[10] = "--";
+    if (p.ground_temp_x100 != GROUND_TEMP_INVALID)
+      snprintf(gndStr, sizeof(gndStr), "%.2fC", p.ground_temp_x100 / 100.0f);
     char invStr[8] = "--";
     float inv;
     if (inversionDelta(inv)) snprintf(invStr, sizeof(invStr), "%.1f", inv);
-    Serial.printf("RX node=%s seq=%u lost=%u T=%.2fC RH=%.1f%% Td=%.2fC Tw=%.2fC bat=%umV ver=%u  sprk=%s inv=%s  buf=%u\n",
+    Serial.printf("RX node=%s seq=%u lost=%u T=%.2fC RH=%.1f%% Td=%.2fC Tw=%.2fC gnd=%s bat=%umV ver=%u fw=%u  sprk=%s inv=%s  buf=%u\n",
                   nodeName(p.node_id),
                   p.seq,
                   (unsigned)lost,
@@ -1313,8 +1350,10 @@ void loop() {
                   p.humidity_pct,
                   p.dew_point_c,
                   p.wet_bulb_c,
+                  gndStr,
                   p.battery_mv,
                   p.packet_version,
+                  p.fw_version,
                   sprinklerLabel(sprinklerVerdict(p.wet_bulb_c)),
                   invStr,
                   (unsigned)bufCount);

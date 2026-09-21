@@ -318,26 +318,40 @@ static bool readGroundTemp(float &t_c) {
 // SDA reads high and nothing is toggled.
 static void i2cRecover() {
   Wire.end();
-  pinMode(SCL_PIN, OUTPUT_OPEN_DRAIN);
-  pinMode(SDA_PIN, OUTPUT_OPEN_DRAIN);
-  digitalWrite(SCL_PIN, HIGH);
-  digitalWrite(SDA_PIN, HIGH);
+
+  // Sample the lines as INPUT, not OUTPUT_OPEN_DRAIN. On the ESP32 Arduino
+  // core an open-drain OUTPUT does not enable the pin input buffer, so
+  // digitalRead() there does not report the real line state and reads LOW on a
+  // perfectly healthy bus. That made this routine fire on every wake and drive
+  // an unnecessary STOP at the SHT40 before each transaction. The external
+  // pull-ups hold both lines high, so plain INPUT (no internal pull) reads the
+  // bus as it actually is.
+  pinMode(SCL_PIN, INPUT);
+  pinMode(SDA_PIN, INPUT);
   delayMicroseconds(5);
+
   if (digitalRead(SDA_PIN) == LOW) {
     Serial.println("i2c: SDA held low, recovering bus");
-    for (int i = 0; i < 9 && digitalRead(SDA_PIN) == LOW; i++) {
+    pinMode(SCL_PIN, OUTPUT_OPEN_DRAIN);
+    digitalWrite(SCL_PIN, HIGH);
+    for (int i = 0; i < 9; i++) {
       digitalWrite(SCL_PIN, LOW);
       delayMicroseconds(5);
       digitalWrite(SCL_PIN, HIGH);
       delayMicroseconds(5);
+      pinMode(SDA_PIN, INPUT);              // re-check between pulses
+      if (digitalRead(SDA_PIN) == HIGH) break;
     }
-    digitalWrite(SDA_PIN, LOW);          // STOP: SDA low->high while SCL high
+    // STOP: SDA low->high while SCL is high
+    pinMode(SDA_PIN, OUTPUT_OPEN_DRAIN);
+    digitalWrite(SDA_PIN, LOW);
     delayMicroseconds(5);
     digitalWrite(SCL_PIN, HIGH);
     delayMicroseconds(5);
     digitalWrite(SDA_PIN, HIGH);
     delayMicroseconds(5);
   }
+
   Wire.begin(SDA_PIN, SCL_PIN);
   Wire.setClock(I2C_HZ);
   Wire.setTimeOut(I2C_TIMEOUT_MS);       // so a hung transfer can't stall a wake

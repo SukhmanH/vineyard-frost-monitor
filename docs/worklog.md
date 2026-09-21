@@ -706,3 +706,121 @@ verified this session.
 
 Known-unfinished, deliberately: the 4.7k divider is bench-only and must
 become 220k before battery operation.
+
+---
+
+## 2026-09-20 (later): SHT40 failure, i2cRecover bug, node provisioned
+
+### Learned
+
+- Node id provisioning works and persists: `role: node=0 (top)` survives deep
+  sleep and reflash. Earlier attempts failed for a dull reason worth recording:
+  the command was being typed into the BASE node's serial, whose command set is
+  `stage | dump | elev` and which silently reprints its usage line for anything
+  else. The `node` command only exists on the sensor node.
+- i2cRecover had a real bug. It sampled the bus with
+  `pinMode(pin, OUTPUT_OPEN_DRAIN)` then `digitalRead()`. On the ESP32 Arduino
+  core an open-drain OUTPUT does not enable the pin's input buffer, so that
+  read does not report the true line state and returns LOW on a healthy bus.
+  Effect: "i2c: SDA held low, recovering bus" fired on essentially every wake,
+  and the routine then drove an unnecessary STOP sequence at the SHT40 before
+  each transaction. Fixed by sampling as INPUT (external pull-ups hold the
+  lines) and only switching to OUTPUT_OPEN_DRAIN to drive.
+  A multimeter reading 3.3 V on SDA is what exposed this: the firmware and the
+  hardware disagreed, and the hardware was right.
+- The SHT40 is dead, or its cable is open. Elimination, in order:
+  firmware ruled out by flashing 35fc0a6's main.cpp (byte-identical
+  readSHT4xOnce to current, and the build that read 25.54 C this morning) and
+  observing the identical failure; pins confirmed green->21, yellow->22;
+  power and ground measured at 3.3 V; the DS18B20 shares those rails and reads
+  fine; SDA and SCL both idle HIGH by meter and by a temporary bus scan; no
+  device ACKs at 0x44. A part with power, ground, correct pins and healthy
+  pull-ups that will not ACK its own address is dead.
+  The scan's phantom ACKs (0x05, then 0x40/0x41/0x4C, then none, then sixteen
+  addresses including 0x73-0x78) are a floating line being misread as
+  acknowledgements, not devices. Varying wildly between runs is the tell.
+
+### Changed
+
+- i2cRecover line-state sampling (above). Not yet committed.
+
+### Failed and why
+
+- The temporary I2C bus scanner sweeps 126 addresses at a 50 ms timeout and
+  outran the node's 10 s watchdog, so it aborted mid-scan and rebooted in a
+  loop. Partial scans are what produced the inconsistent address lists. A
+  diagnostic that runs inside a watchdog-supervised wake has to feed the
+  watchdog; obvious in hindsight, and it cost a flash cycle to learn.
+- Three wrong theories offered to the user before measuring: swapped yellow
+  wires, the 4-pin probe connector, and a missing pull-up. All were plausible
+  and none were checked against an instrument first. The meter settled in one
+  step what three rounds of reasoning did not. Measure before theorising when
+  an instrument is available.
+
+### Uncertain
+
+- Dead sensor vs open cable is unresolved. The distinguishing test is a
+  current measurement on the sensor's VDD (a working SHT40 draws a few hundred
+  uA during conversion, ~0 if dead), but the user's multimeter current range
+  reads 0 on everything, most likely a blown fuse. No spare SHT40 on hand to
+  swap in, which would have settled it immediately.
+- What killed it is unknown. The node ran for a period with GND disconnected
+  while 3V3 was present, which can damage an I2C part through its protection
+  diodes, but the timeline is not tight enough to call that the cause.
+
+### Next investigation
+
+1. Replace the SHT40 (~$4; order two, a deployed system wants a spare).
+   Keep the dead one for a post-mortem once a working meter exists.
+2. Commit the i2cRecover fix.
+3. Rotate the InfluxDB token. It was printed in a session transcript today.
+4. 220k divider resistors before any battery operation.
+5. Push latest.txt to the otaUpdates repo; `ota: latest=-1` is a failed fetch,
+   and the OTA path is otherwise confirmed working (wifi joins, version check
+   runs, battery gate enforces correctly).
+
+### Current top priority
+
+Replacement SHT40. Air temperature and humidity are the primary measurement;
+without them Td, Tw and every frost verdict are NaN, and the sprinkler
+decision the product exists to make cannot be computed. Ground temp alone is
+an early-warning supplement, not a substitute.
+
+---
+
+## AWAITING APPROVAL
+
+CONFIRMED on independent hardware (same session, later): the SHT40 was moved
+to the BASE node, green->21 yellow->22, and probed there with a temporary
+scan. Result: no ACK on the 0xFD measure command, no device at 0x44, and a
+different set of phantom addresses than the sensor node produced. A second
+ESP32, different board, different wiring, same failure. The sensor node is
+exonerated; the part or its cable is dead. Order two replacements.
+
+### D4 firmware: fix i2cRecover bus-state sampling
+
+Commit message:
+
+    firmware: sample I2C lines as INPUT in bus recovery
+
+    i2cRecover checked for a stuck bus by configuring SDA as
+    OUTPUT_OPEN_DRAIN and calling digitalRead(). On the ESP32 Arduino core
+    an open-drain OUTPUT does not enable the pin input buffer, so that read
+    does not report the real line state and comes back LOW on a healthy bus.
+
+    The routine therefore announced "SDA held low" on nearly every wake and
+    drove an unnecessary STOP sequence at the sensor before each
+    transaction. Sample as INPUT, where the external pull-ups hold the lines,
+    and switch to OUTPUT_OPEN_DRAIN only to drive the recovery clocks.
+
+    Found by disagreement between the firmware and a multimeter: the meter
+    read 3.3 V on SDA while the firmware insisted it was low.
+
+Files:
+- firmware/sensor_node/src/main.cpp (M): i2cRecover sampling.
+
+Build status: esp32dev and esp32dev_field both green.
+Flash ordering: sensor node only. No wire-format change.
+
+Note: this fix does NOT resolve the current SHT40 failure, which is a
+hardware fault (see above). It is a real bug found while investigating one.

@@ -9,7 +9,7 @@
 //
 // v4 adds ground_temp_x100 (DS18B20 at the canopy floor, where frost forms
 // first) and fw_version (Influx can then answer which node runs which build).
-// See docs/schema-v4.md. The base accepts v3 and v4 lengths during the
+// The base accepts v3 and v4 lengths during the
 // transition, so flash the base first, then nodes one at a time.
 #define SENSOR_PACKET_VERSION 4
 

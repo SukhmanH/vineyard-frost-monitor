@@ -24,7 +24,7 @@ void test_station_pressure_standard_atmosphere() {
   TEST_ASSERT_TRUE(station_pressure_hpa(800.0f) < station_pressure_hpa(400.0f));
 }
 
-// The PROJECT.md frost-night table, at 400 m station pressure. These four rows
+// The frost-night table, at 400 m station pressure. These four rows
 // are the product's core claim: air reads safe, wet bulb does not.
 void test_wet_bulb_frost_night_table() {
   const float p = station_pressure_hpa(400.0f);

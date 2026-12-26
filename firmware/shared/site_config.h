@@ -10,7 +10,7 @@
 
 // ---- field ----
 #define SLEEP_SECONDS       600                    // sensor node: 10 min cycle
-#define POST_PERIOD_MS      (300UL * 1000UL)       // base: 5 min batches per PROJECT.md
+#define POST_PERIOD_MS      (300UL * 1000UL)       // base: 5 min batches
 #define NODE_SILENCE_MS     (30UL * 60UL * 1000UL) // ~3 missed node cycles
 #define FIRST_SEEN_GRACE_MS (2UL * 60UL * 60UL * 1000UL)
 #define ESPNOW_STALE_MS     (12UL * 60UL * 1000UL) // assumes >=2 nodes at 10 min: worst legit gap ~5 min

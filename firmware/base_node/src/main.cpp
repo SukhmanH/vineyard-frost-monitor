@@ -422,8 +422,7 @@ void dumpFrostLog() {
 // dropped at the gate anyway. It proved nothing.
 //
 // What is worth proving on the bench is that signing and verification agree and
-// that a tampered frame is rejected: the same property the "spoof check" drill
-// in docs/deployment-checklist.md exercises with a third board.
+// that a tampered frame is rejected.
 void selfTestAuth() {
   SensorPacket t = {};
   t.node_id        = NODE_BASE;
@@ -541,7 +540,7 @@ void onReceive(const uint8_t *mac_addr, const uint8_t *data, int len) {
   lastRxMs = millis();
 
   // v3 -> v4 rollout: accept both wire sizes so the base can be flashed first
-  // and nodes migrated one at a time (docs/schema-v4.md). A short v3 frame is
+  // and nodes migrated one at a time. A short v3 frame is
   // zero-extended, then the absent fields take their invalid markers so nothing
   // downstream mistakes a missing ground probe for a real 0.00 C.
   // Drop the v3 branch once every node reports a fw_version.
